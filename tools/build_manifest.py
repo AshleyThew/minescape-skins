@@ -13,6 +13,12 @@ The manifest is not kept in git: main takes pull requests only and CI cannot com
 so the published release is the store. --baseline points at the previous manifest (the
 release asset) and --output at where to write the new one.
 
+Posed skins (see tools/posed.py) are built here too: each pair listed in posed.json is
+stamped from its base PNG and uploaded as its own entry, BASE@POSE, through the same quota
+and retries. A pair is re-uploaded only when its base image, its model or its pose id
+changes. The pose ids come from the resource pack's poses.json (--poses); without one no
+posed skin is uploaded and the ones already published are kept as they are.
+
     python tools/build_manifest.py --check --baseline previous.json
     python tools/build_manifest.py --verify --baseline previous.json
     python tools/build_manifest.py --upload --baseline previous.json --output manifest.json
@@ -22,20 +28,24 @@ import argparse
 import base64
 import hashlib
 import json
+import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import pending as pending_textures
+import posed as posed_skins
 import upload as mineskin
 import validate as validator
 from skinfile import iter_skins
 
 ROOT = Path(__file__).resolve().parent.parent
 SKINS = ROOT / "skins"
+POSED_LIST = ROOT / "posed.json"
 
 # Replacing an existing skin throws away a texture and signature that were working, so a
 # push that rewrites a big slice of the set is almost always a mistake and stops here.
@@ -118,11 +128,108 @@ def plan(files, previous, force_all):
             # The model is baked into the signed texture, so switching Steve/Alex needs a
             # fresh upload even though the image bytes are identical.
             changed.append(name)
-    removed = sorted(set(previous) - set(files))
+    # Posed entries are planned by plan_posed - they have no file of their own.
+    removed = sorted(n for n in set(previous) - set(files) if not posed_skins.is_posed(n))
     return changed, removed
 
 
-def main():
+class PosedPlan:
+    """What happens to each posed pair this run."""
+
+    def __init__(self):
+        self.pairs = {}        # name -> Pair, every well-formed listed pair
+        self.wanted = {}       # name -> the "posed" record its manifest entry should carry
+        self.changed = []      # names to stamp and upload
+        self.kept = []         # names whose previous entry is kept although it may be stale
+        self.removed = []      # names in the previous manifest no longer listed
+        self.carry = []        # previous entries copied through untouched (posed.json unreadable)
+        self.errors = []       # (where, message) - reported, and fail the run
+        self.notes = []        # messages that explain a skip
+        self.poses = None
+        self.problem = None    # why poses.json is unavailable, if it is
+
+
+def posed_record(pair, pose_id, base_sha):
+    return {
+        "base": pair.base,
+        "pose": pair.pose,
+        "id": pose_id,
+        "kind": posed_skins.KINDS[pair.kind_name],
+        "marker": posed_skins.MARKER_VERSION,
+        "base_sha256": base_sha,
+    }
+
+
+def plan_posed(files, previous, force_all, poses_source=None, list_path=None, allow_id_change=False):
+    """
+    Which posed pairs to upload, keep or drop.
+
+    A pair is uploaded when it is new, or its base image, its model (kind) or the marker it
+    would carry changed. A pose whose id differs from the one recorded is reported, never
+    silently re-stamped: ids are append-only in the pack, so it means the pack broke that,
+    and the published skin is kept until someone decides (--allow-pose-id-change).
+    """
+    p = PosedPlan()
+    raw, list_errors = posed_skins.load_list(list_path or POSED_LIST)
+    p.errors += list_errors
+    listed, errors, _ = posed_skins.check(raw, files, None)
+    p.errors += errors
+    p.pairs = {pair.name: pair for pair in listed}
+
+    previous_posed = {n for n in previous if posed_skins.is_posed(n)}
+    if list_errors and not raw:
+        # posed.json exists but cannot be read at all: a broken file must not read as "no
+        # posed skins" and wipe every published one. Keep them all, as they are.
+        p.carry = sorted(previous_posed)
+        p.notes.append("posed.json could not be read - every published posed skin is kept as it is")
+        return p
+    p.removed = sorted(previous_posed - set(p.pairs))
+
+    if p.pairs:
+        try:
+            p.poses = posed_skins.load_poses(poses_source)
+        except posed_skins.PosesUnavailable as e:
+            p.problem = str(e)
+
+    for name, pair in sorted(p.pairs.items()):
+        prev = previous.get(name)
+        if p.poses is None:
+            if prev:
+                p.kept.append(name)
+            p.notes.append(name + ": waiting for the pack's poses.json"
+                           + (" - the published one is kept" if prev else " - not published yet"))
+            continue
+        if pair.pose not in p.poses:
+            p.errors.append((POSED_LIST.name, "'" + pair.base + "': the pack has no pose '" + pair.pose + "'"
+                             + (" - the published " + name + " is kept" if prev else "")))
+            if prev:
+                p.kept.append(name)
+            continue
+
+        pose_id = p.poses.ids[pair.pose]
+        base_sha = hashlib.sha256(pair.skin.read()).hexdigest()
+        want = posed_record(pair, pose_id, base_sha)
+        p.wanted[name] = want
+        recorded = (prev or {}).get("posed") or {}
+
+        if prev and recorded.get("pose") == pair.pose and "id" in recorded and recorded["id"] != pose_id:
+            message = ("'" + name + "' was stamped with pose id " + str(recorded["id"]) + " but the pack now gives '"
+                       + pair.pose + "' id " + str(pose_id) + " - pose ids are meant to be append-only")
+            if allow_id_change:
+                p.notes.append(message + "; re-stamping (--allow-pose-id-change)")
+                p.changed.append(name)
+            else:
+                p.errors.append((POSED_LIST.name, message + "; the published skin is kept. Fix the pack, or "
+                                 "re-run with --allow-pose-id-change"))
+                p.kept.append(name)
+            continue
+
+        if force_all or not prev or any(recorded.get(k) != want[k] for k in ("base_sha256", "id", "kind", "marker")):
+            p.changed.append(name)
+    return p
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser()
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--check", action="store_true", help="report changes, upload nothing")
@@ -135,7 +242,11 @@ def main():
     ap.add_argument("--output", type=Path, help="where to write the new manifest (--upload only)")
     ap.add_argument("--max-uploads", type=int, help="stop after this many uploads, leaving the rest for the next run")
     ap.add_argument("--retry-file", type=Path, help="write the seconds to wait here when the quota stops the run")
-    args = ap.parse_args()
+    ap.add_argument("--poses", help="the pack's poses.json, a path or URL (default $" + posed_skins.POSES_ENV
+                                    + ", else the pack's release)")
+    ap.add_argument("--allow-pose-id-change", action="store_true",
+                    help="re-stamp posed skins whose pose id changed in the pack (ids should never change)")
+    args = ap.parse_args(argv)
 
     errors = validator.validate(SKINS)
     if errors:
@@ -148,6 +259,7 @@ def main():
     if args.baseline and not Path(args.baseline).exists():
         print("no baseline manifest at " + str(args.baseline) + " - treating every skin as new")
     changed, removed = plan(files, previous, args.force_all)
+    posed = plan_posed(files, previous, args.force_all, args.poses, POSED_LIST, args.allow_pose_id_change)
 
     added = [n for n in changed if n not in previous]
     replaced = [n for n in changed if n in previous]
@@ -157,7 +269,8 @@ def main():
     # says what merging would actually spend quota on.
     supplied = {n for n in pending_textures.load()[0] if n in changed}
 
-    print(str(len(files)) + " skins on disk, " + str(len(previous)) + " in the manifest")
+    real_previous = sum(1 for n in previous if not posed_skins.is_posed(n))
+    print(str(len(files)) + " skins on disk, " + str(real_previous) + " in the manifest")
     print(str(len(added)) + " new, " + str(len(replaced)) + " replaced, " + str(len(removed)) + " removed")
     if supplied:
         print(str(len(supplied)) + " of those come pre-signed in pending/ and cost no upload")
@@ -167,14 +280,44 @@ def main():
     for name in removed:
         print("  - " + name + "  (REMOVED - any NPC still using this name falls back to the default skin)")
 
+    posed_added = [n for n in posed.changed if n not in previous]
+    posed_replaced = [n for n in posed.changed if n in previous]
+    if posed.pairs or posed.removed or posed.errors:
+        print("")
+        print(str(len(posed.pairs)) + " posed skins listed, "
+              + str(sum(1 for n in previous if posed_skins.is_posed(n))) + " in the manifest")
+        print(str(len(posed_added)) + " new, " + str(len(posed_replaced)) + " replaced, "
+              + str(len(posed.removed)) + " removed")
+        for name in posed.changed:
+            pair = posed.pairs[name]
+            print("  + " + name + "  (" + pair.skin.relpath + " stamped " + pair.pose + " id "
+                  + str(posed.wanted[name]["id"]) + ", " + pair.kind_name + ")")
+        for name in posed.removed:
+            print("  - " + name + "  (REMOVED - no longer listed in posed.json, or its base is gone)")
+        if posed.problem:
+            print("  poses.json unavailable: " + posed.problem)
+            print("  no posed skin is uploaded until it is; published ones are kept as they are")
+        for note in posed.notes:
+            print("  note: " + note)
+        for where, message in posed.errors:
+            print("ERROR " + where + ": " + message, file=sys.stderr)
+
+    print("")
+    print("merging would upload " + str(len(changed) - len(supplied) + len(posed.changed)) + " image(s) ("
+          + str(len(changed) - len(supplied)) + " skins, " + str(len(posed.changed)) + " posed)")
+
     if args.check:
         return 0
 
     if args.verify:
-        if changed or removed:
+        if changed or removed or posed.changed or posed.removed or posed.errors:
             print("")
-            print("the published manifest does not match skins/ - merge to main to rebuild it.",
+            print("the published manifest does not match skins/ and posed.json - merge to main to rebuild it.",
                   file=sys.stderr)
+            return 1
+        if posed.problem and posed.pairs:
+            print("")
+            print("posed skins could not be checked: " + posed.problem, file=sys.stderr)
             return 1
         print("")
         print("the published manifest matches skins/")
@@ -186,7 +329,7 @@ def main():
     # The cap exists because a mistaken bulk push throws away textures and signatures that
     # were working. A pending entry is not that: Mojang has already signed it against the
     # exact PNG in this repo, one deliberate entry per skin, so those are not counted.
-    replaced_uploads = [n for n in uploads if n in previous]
+    replaced_uploads = [n for n in uploads if n in previous] + posed_replaced
     if len(replaced_uploads) > MAX_REPLACEMENTS and not (args.force_all or args.allow_replacements):
         print("")
         print("refusing to replace " + str(len(replaced_uploads)) + " existing skins in one run (limit "
@@ -196,7 +339,8 @@ def main():
               "pending/.", file=sys.stderr)
         return 1
 
-    client = mineskin.Client() if uploads else None
+    total_uploads = len(uploads) + len(posed.changed)
+    client = mineskin.Client() if total_uploads else None
     budget = 0
     if client:
         print("key limits: " + str(client.grants))
@@ -207,10 +351,36 @@ def main():
         print("uploading at most " + str(budget) + " skin(s) this run")
 
     skins = {}
-    done = 0
+    state = {"done": 0, "stopped": None}
     failures = []
     deferred = []
-    stopped = None
+
+    def upload_one(name, path, variant):
+        """(texture, signature) or None when it was deferred or failed; records which."""
+        if state["stopped"] is not None or state["done"] >= budget:
+            deferred.append(name)
+            return None
+        try:
+            print("uploading " + name + " (" + variant + ")... ["
+                  + str(state["done"] + 1) + "/" + str(min(total_uploads, budget)) + "]")
+            # MineSkin's name is only a label; keep it to plain characters.
+            label = re.sub(r"[^A-Za-z0-9_-]", "-", name)[:20]
+            result = client.upload(path, label, variant)
+            state["done"] += 1
+            return result
+        except mineskin.QuotaExhausted as e:
+            # Everything uploaded so far is still good; stop here and keep it.
+            state["stopped"] = e
+            print("  " + str(e))
+            deferred.append(name)
+            if args.retry_file:
+                # Lets the caller wait exactly as long as the API asked, rather than
+                # guessing at an hour.
+                args.retry_file.write_text(str(int(e.retry_after)), encoding="utf-8")
+        except mineskin.UploadError as e:
+            failures.append((name, str(e)))
+            print("  FAILED " + name + ": " + str(e))
+        return None
 
     for name, f in sorted(files.items()):
         digest = hashlib.sha256(f.read()).hexdigest()
@@ -225,11 +395,10 @@ def main():
             }
             if previous.get(name, {}).get("display"):
                 entry["display"] = previous[name]["display"]
-        elif name in changed and stopped is None and done < budget:
-            try:
-                print("uploading " + name + " (" + f.variant + ")... ["
-                      + str(done + 1) + "/" + str(min(len(uploads), budget)) + "]")
-                value, signature = client.upload(f.path, name, f.variant)
+        elif name in changed:
+            result = upload_one(name, f.path, f.variant)
+            if result:
+                value, signature = result
                 entry = {
                     "texture": value,
                     "signature": signature,
@@ -239,21 +408,6 @@ def main():
                 # A display override is content, not upload output - never lose it.
                 if previous.get(name, {}).get("display"):
                     entry["display"] = previous[name]["display"]
-                done += 1
-            except mineskin.QuotaExhausted as e:
-                # Everything uploaded so far is still good; stop here and keep it.
-                stopped = e
-                print("  " + str(e))
-                deferred.append(name)
-                if args.retry_file:
-                    # Lets the caller wait exactly as long as the API asked, rather than
-                    # guessing at an hour.
-                    args.retry_file.write_text(str(int(e.retry_after)), encoding="utf-8")
-            except mineskin.UploadError as e:
-                failures.append((name, str(e)))
-                print("  FAILED " + name + ": " + str(e))
-        elif name in changed:
-            deferred.append(name)
 
         if entry is None:
             if name not in previous:
@@ -270,22 +424,64 @@ def main():
             entry.pop("slim", None)
         skins[name] = entry
 
+    # Posed skins after the plain ones, so a quota window spends itself on skins NPCs stand
+    # in before the poses of those skins.
+    with tempfile.TemporaryDirectory(prefix="posed-") as scratch:
+        for name, pair in sorted(posed.pairs.items()):
+            entry = None
+            if name in posed.changed:
+                want = posed.wanted[name]
+                try:
+                    data = posed_skins.stamp_file(pair.skin.path, want["id"], want["kind"], posed.poses.tag)
+                except posed_skins.StampError as e:
+                    failures.append((name, str(e)))
+                    print("  FAILED " + name + ": " + str(e))
+                    data = None
+                if data is not None:
+                    path = Path(scratch) / (re.sub(r"[^A-Za-z0-9_]", "_", name) + ".png")
+                    path.write_bytes(data)
+                    result = upload_one(name, path, pair.variant)
+                    if result:
+                        value, signature = result
+                        entry = {
+                            "texture": value,
+                            "signature": signature,
+                            "image_sha256": hashlib.sha256(data).hexdigest(),
+                            "texture_url": texture_url(value),
+                            "posed": want,
+                        }
+                        if pair.slim:
+                            entry["slim"] = True
+            if entry is None:
+                if name not in previous:
+                    continue
+                entry = dict(previous[name])
+            # The region follows the base for free; the model is the texture's, so it only
+            # changes with an upload.
+            entry["region"] = pair.skin.region
+            skins[name] = entry
+    for name in posed.carry:
+        skins[name] = previous[name]
+
     skins = dict(sorted(skins.items()))
 
     outstanding = sorted(set(deferred) | {n for n, _ in failures})
+    failed = bool(failures) or bool(posed.errors)
 
     print("")
-    print("uploaded " + str(done) + " skin(s) this run"
+    print("uploaded " + str(state["done"]) + " skin(s) this run"
           + (", adopted " + str(len(adopted)) + " pre-signed" if adopted else ""))
     if outstanding:
         print(str(len(outstanding)) + " still to do: " + ", ".join(outstanding[:10])
               + (" ..." if len(outstanding) > 10 else ""))
+    if posed.problem and posed.pairs:
+        print("posed skins skipped: " + posed.problem)
 
     # Writing an identical manifest with a fresh `generated` stamp would change its
     # SHA-256, which defeats the server's "same digest, nothing to download" shortcut.
     if skins == previous:
         print("nothing changed - no new manifest written")
-        return 1 if failures else (PARTIAL if outstanding else 0)
+        return 1 if failed else (PARTIAL if outstanding else 0)
 
     doc = {
         "version": 1,
@@ -298,7 +494,7 @@ def main():
     out.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print("wrote " + str(out) + " with " + str(len(skins)) + " skins")
 
-    return 1 if failures else (PARTIAL if outstanding else 0)
+    return 1 if failed else (PARTIAL if outstanding else 0)
 
 
 if __name__ == "__main__":

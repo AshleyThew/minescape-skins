@@ -6,6 +6,7 @@ on:
     paths:
       - 'skins/**'
       - 'pending/**'
+      - 'posed.json'
       - 'tools/**'
       - '.github/workflows/release.yml'
   workflow_dispatch:

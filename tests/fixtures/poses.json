@@ -1,0 +1,10 @@
+{
+  "format": 2,
+  "marker": {"version": 2, "tag": [80, 79, 83], "kinds": {"wide": 0, "slim": 1}},
+  "poses": [
+    {"id": 0, "name": "seated", "description": "Sitting on a chair or bench"},
+    {"id": 1, "name": "kneeling", "description": "On one knee"},
+    {"id": 2, "name": "lying", "description": "Flat on the back"}
+  ],
+  "comment": "A pinned copy in the resource pack's format 2, for tests only. Keys other than format, marker and poses are ignored."
+}

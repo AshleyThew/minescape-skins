@@ -90,12 +90,71 @@ Both 64×64 and the pre-1.8 64×32 layout are accepted — four skins (`DIANGO`,
 
 `image_sha256` is the digest of the PNG in this repo, and it is what makes incremental uploads work: CI re-uploads a skin only when its image digest changes. **Unchanged entries are copied through byte-for-byte, so working signatures are never regenerated.** A changed skin that comes with a verified entry in [`pending/`](pending) takes its texture from there instead of from an upload.
 
+Posed skins (below) are entries too, named `BASE@POSE`, with a `posed` object; see [Posed skins](#posed-skins).
+
+## Posed skins
+
+The resource pack draws a player-model NPC seated, kneeling and so on when its skin carries a pose marker. Each pose a skin is needed in is its own signed texture, so its own manifest entry — but nobody draws those images: they are stamped from the base skin when merging, from a list.
+
+### The list: `posed.json`
+
+```json
+{
+  "skins": {
+    "DEFAULT_MALE_WHITE": ["seated", "kneeling"],
+    "MAN": ["seated"]
+  }
+}
+```
+
+Each key is a skin name, as its file is named; each value the poses it is needed in, by the names the resource pack gives them. **Only listed pairs are produced** — that list above is three uploads, not every skin times every pose. One file for the whole repo rather than one per region: names are global, a skin can move between region folders for free without its poses moving with it, and duplicates are caught in one place.
+
+### What gets uploaded
+
+For each pair, merging stamps the base PNG and uploads it as the entry `BASE@POSE` (`MAN@SEATED`; pose upper-cased), with the base's model (Steve, or Alex for a `.slim.png`) and the base's region. The marker is two pixels in the skin's top-left corner, which no part of the model uses; every other pixel is the base unchanged:
+
+| Pixel | R | G | B | A |
+|---|---|---|---|---|
+| (0,0) | 80 | 79 | 83 | 255 |
+| (1,0) | marker version, 2 | kind: 0 wide (Steve), 1 slim (Alex) | the pose's id, 0–63 | 255 |
+
+`python tools/posed.py --stamp IN.png OUT.png --id 0 --kind slim` stamps one by hand (or `--pose seated`, which looks the id up). Stamping refuses a base that is not 64×64 or already carries the marker (pixel (0,0) reading 80, 79, 83 at alpha 254 or more), and checks afterwards that only those two pixels changed. Whatever art a base had in those two pixels is overwritten — twelve current skins have something there (the six `DEFAULT_*` bodies, the jack-lantern and skeleton costumes, `MAN`, `GARDNER_GHOST`), none of it visible in game.
+
+```json
+"MAN@SEATED": {
+  "texture": "…", "signature": "…", "image_sha256": "…", "texture_url": "…",
+  "region": "multi",
+  "posed": {"base": "MAN", "pose": "seated", "id": 0, "kind": 0, "marker": 2, "base_sha256": "…"}
+}
+```
+
+A posed entry is re-uploaded only when what it was stamped from changes — `base_sha256` (the base PNG's digest), the pose's `id`, the `kind` or the `marker` version — so:
+
+- an unchanged pair is never uploaded again;
+- changing a base PNG re-uploads it and every listed pose of it;
+- adding a pose to the list uploads that pair only;
+- removing a pair from the list (or deleting its base) drops its entry;
+- moving the base to another region folder costs nothing, and switching it to `.slim` re-uploads its poses with the Alex model.
+
+Posed uploads go through the same MineSkin client, quota and retries as everything else, after the plain skins, and count towards the 50-replacement cap (lifted the same way, with `allow_replacements`). A run the quota cuts short leaves the remaining pairs for the next run of *Release skins*, like any other skin. The `pending/` route does not cover them: their image is not a file in this repository.
+
+### Pose names and ids come from the resource pack
+
+The pack publishes `poses.json` in its release, and owns the names and ids. CI reads it from `https://github.com/Dablakbandit/minescape-resourcepack/releases/download/patreon/poses.json` (public, no token; checked against the `poses.json.sha1` beside it). `--poses <path or URL>`, or `POSES_JSON` in the environment, points at another — a local copy for testing, for instance [`tests/fixtures/poses.json`](tests/fixtures/poses.json).
+
+- **On a pull request** `tools/posed.py --check` fails on a listed skin that does not exist or is not 64×64, a pose the pack does not have, a skin listed twice or a pose listed twice, a name containing `@`, or a base that already carries a marker. If the pack's `poses.json` cannot be fetched it warns instead of failing, so the list can be prepared before the pack ships the poses.
+- **On merge**, without the pack's `poses.json` no posed skin is stamped or uploaded and the published ones are kept as they are; it says so in the log. The plain skins go out as normal. Once the pack has published it, run the *Release skins* workflow by hand (or merge a change under `skins/`, `pending/`, `tools/` or to `posed.json`) and the posed skins follow.
+- Pose ids are append-only in the pack. If one ever changes, the release reports it, keeps the published skin and goes red rather than quietly re-stamping it; `--allow-pose-id-change` re-stamps when that really is intended.
+
+A real skin's file may not contain `@` — that character marks a posed entry, which is what lets anything reading the manifest tell them apart.
+
 ## Tools
 
 | | |
 |---|---|
 | `tools/validate.py` | Filename, PNG format and dimension checks. Runs on PRs and before any upload. |
 | `tools/pending.py` | Pre-signed textures in `pending/`: builds them from a Mojang profile, and verifies them against Mojang. |
+| `tools/posed.py --check` | Checks `posed.json` against `skins/` and the pack's `poses.json`. `--stamp` stamps one posed skin. |
 | `tools/build_manifest.py --check` | Reports which skins would be uploaded. Uploads nothing, needs no API key. |
 | `tools/build_manifest.py --verify` | Same, but exits non-zero if the published manifest and the images disagree. |
 | `tools/build_manifest.py --upload` | Uploads changed skins and writes a new manifest. Used by CI after a merge. |
@@ -107,6 +166,8 @@ All three take `--baseline <previous manifest>`; fetch one with `gh release down
 | `tools/skinfile.py` | Resolves a path to its skin name, region and model variant. |
 | `tools/seed.py` | One-time bootstrap from the old `Skins.java` enum. Kept so the seed stays reproducible. |
 | `tools/skins_source.py` | Parser for that enum. |
+
+`python -m unittest discover tests` runs the tests: stamping, `posed.json` checks, and whole releases against a stand-in for MineSkin on localhost (no key, nothing uploaded).
 
 `build_manifest.py` refuses to **replace** more than 50 existing skins in one run, since each replacement discards a texture and signature that were working; run the release workflow with `allow_replacements` ticked (`--allow-replacements`) if that really is intended. `--force-all` is different: it re-uploads every skin. Adding new skins is not capped.
 
