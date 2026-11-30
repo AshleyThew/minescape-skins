@@ -48,6 +48,12 @@ def validate(skins_dir):
         if f.path.suffix != ".png":
             errors.append((f.relpath, "only .png is allowed - skins need an alpha channel, which jpg cannot store"))
             continue
+        if "@" in f.name:
+            # NAME@POSE is how posed variants are named in the manifest; they are stamped from
+            # their base at release, never committed as files.
+            errors.append((f.relpath, "'@' is reserved for posed skins - list the pose in posed.json "
+                                      + "against the base skin instead of adding a file"))
+            continue
         if not NAME_RE.match(f.name):
             errors.append((f.relpath, "'" + f.name + "' must be UPPER_SNAKE_CASE. Name a slim skin "
                                       + "NAME.slim.png, not NAME.SLIM.png"))

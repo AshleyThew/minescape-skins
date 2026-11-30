@@ -44,6 +44,14 @@ jobs:
         continue-on-error: true
         run: python tools/pending.py --check --markdown "$RUNNER_TEMP/pending.md"
 
+      # posed.json against skins/ and the resource pack's published poses.json. If the pack
+      # has not published one yet the pose names are left unchecked with a warning rather
+      # than failing: merging then publishes no new posed skin until it has.
+      - name: Check posed skins
+        id: posed
+        continue-on-error: true
+        run: python tools/posed.py --check --markdown "$RUNNER_TEMP/posed.md"
+
       # Runs whether validation passed or failed. A clean PR gets no comment, but one that
       # was failing and has been fixed sees its report flip to "passed" instead of leaving
       # a stale wall of errors behind.
@@ -52,7 +60,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           MARKER: '<!-- skins-validate -->'
-          FAILED: ${{ steps.validate.outcome == 'failure' || steps.pending.outcome == 'failure' }}
+          FAILED: ${{ steps.validate.outcome == 'failure' || steps.pending.outcome == 'failure' || steps.posed.outcome == 'failure' }}
         run: |
           printf '%s\n\n' "$MARKER" > "$RUNNER_TEMP/comment.md"
           cat "$RUNNER_TEMP/report.md" >> "$RUNNER_TEMP/comment.md"
@@ -60,6 +68,11 @@ jobs:
           if [ -s "$RUNNER_TEMP/pending.md" ]; then
             printf '\n---\n\n' >> "$RUNNER_TEMP/comment.md"
             cat "$RUNNER_TEMP/pending.md" >> "$RUNNER_TEMP/comment.md"
+          fi
+          # Empty unless posed.json lists something (or is broken).
+          if [ -s "$RUNNER_TEMP/posed.md" ]; then
+            printf '\n---\n\n' >> "$RUNNER_TEMP/comment.md"
+            cat "$RUNNER_TEMP/posed.md" >> "$RUNNER_TEMP/comment.md"
           fi
           # One sticky comment per PR: update the previous report instead of stacking new ones.
           existing=$(gh api "repos/${{ github.repository }}/issues/$PR/comments" --paginate \
@@ -75,7 +88,7 @@ jobs:
           fi
 
       - name: Fail on invalid skins
-        if: steps.validate.outcome == 'failure' || steps.pending.outcome == 'failure'
+        if: steps.validate.outcome == 'failure' || steps.pending.outcome == 'failure' || steps.posed.outcome == 'failure'
         run: |
           echo "Skin validation failed - see the comment on this pull request." >&2
           exit 1
