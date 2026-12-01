@@ -80,6 +80,8 @@ class FakeMineSkin:
         self.uploads = []
         self.window = 0
         self.jobs = {}
+        # Errors the next jobs fail with, one each, before any completes.
+        self.failures = []
         self.lock = threading.Lock()
         fake = self
 
@@ -106,6 +108,8 @@ class FakeMineSkin:
                     job = fake.jobs.get(self.path.rsplit("/", 1)[1])
                     if job is None:
                         return self._send(404, {"errors": [{"code": "not_found", "message": "job"}]})
+                    if "errors" in job:
+                        return self._send(200, {"job": {"status": "failed"}, "errors": job["errors"]})
                     return self._send(200, {"job": {"status": "completed"}, "skin": job})
                 return self._send(404, {})
 
@@ -134,6 +138,9 @@ class FakeMineSkin:
                         skin["SKIN"]["metadata"] = {"model": "slim"}
                     value = base64.b64encode(json.dumps({"textures": skin}).encode()).decode()
                     job_id = "job" + str(len(fake.uploads))
+                    if fake.failures:
+                        fake.jobs[job_id] = {"errors": [fake.failures.pop(0)]}
+                        return self._send(200, {"job": {"id": job_id, "status": "waiting"}})
                     fake.jobs[job_id] = {"texture": {"data": {"value": value, "signature": "sig-" + digest[:16]}}}
                 return self._send(200, {"job": {"id": job_id, "status": "waiting"}})
 

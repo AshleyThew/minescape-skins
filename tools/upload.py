@@ -33,9 +33,20 @@ POLL_ATTEMPTS = 60
 TRANSIENT_JOB_CODES = ("timeout", "unavailable", "internal_error")
 JOB_ATTEMPTS = 3
 
+# The same step fails when Mojang is rate-limiting the account MineSkin used
+# ('skin_change_failed ... due to Mojang rate-limiting'). Trying again straight away meets
+# the same limit, so wait, longer each time. A run only waits so long over all its skins:
+# past that the limit is not passing, and what is left is for the next run.
+RATE_LIMIT_WAITS = (30, 60, 120)
+RATE_LIMIT_BUDGET = 600
+
 
 class _TransientJob(Exception):
     """The queue job failed in a way that is worth trying again."""
+
+
+class _MojangRateLimit(_TransientJob):
+    """Mojang would not change the skin yet. Worth trying again after a wait."""
 
 
 class UploadError(Exception):
@@ -48,6 +59,11 @@ class QuotaExhausted(Exception):
     def __init__(self, retry_after):
         super().__init__("MineSkin quota exhausted; retry in " + str(int(retry_after)) + "s")
         self.retry_after = retry_after
+
+
+def _is_rate_limit(errors):
+    text = " ".join(str(e.get("code", "")) + " " + str(e.get("message", "")) for e in errors if isinstance(e, dict))
+    return "rate-limit" in text.lower().replace("rate limit", "rate-limit").replace("rate_limit", "rate-limit")
 
 
 def api_key():
@@ -96,6 +112,7 @@ class Client:
         per_minute = max(float(self.grants.get("per_minute", 20)), 1)
         self.delay = max(float(self.grants.get("delay", 3)), 60.0 / per_minute) + 0.5
         self._next_allowed = 0.0
+        self._rate_limit_waited = 0
 
     @property
     def per_hour(self):
@@ -170,12 +187,23 @@ class Client:
         if variant not in ("classic", "slim"):
             raise UploadError("unknown model variant: " + variant)
 
-        for attempt in range(1, JOB_ATTEMPTS + 1):
+        tries = failures = limited = 0
+        while True:
+            tries += 1
             try:
                 return self._attempt(path, name, variant)
+            except _MojangRateLimit as e:
+                wait = RATE_LIMIT_WAITS[limited] if limited < len(RATE_LIMIT_WAITS) else None
+                limited += 1
+                if wait is None or self._rate_limit_waited + wait > RATE_LIMIT_BUDGET:
+                    raise UploadError(str(e) + " (after " + str(tries) + " attempts)")
+                print("    " + str(e) + ", retrying in " + str(wait) + "s", flush=True)
+                self._rate_limit_waited += wait
+                time.sleep(wait)
             except _TransientJob as e:
-                if attempt == JOB_ATTEMPTS:
-                    raise UploadError(str(e) + " (after " + str(JOB_ATTEMPTS) + " attempts)")
+                failures += 1
+                if failures == JOB_ATTEMPTS:
+                    raise UploadError(str(e) + " (after " + str(tries) + " attempts)")
                 print("    " + str(e) + ", retrying")
                 time.sleep(self.delay)
 
@@ -204,6 +232,8 @@ class Client:
                 errors = status_result.get("errors") or []
                 codes = [str(e.get("code", "")) for e in errors if isinstance(e, dict)]
                 message = "job failed: " + str(errors or "unknown")
+                if _is_rate_limit(errors):
+                    raise _MojangRateLimit(message)
                 if any(code in TRANSIENT_JOB_CODES for code in codes):
                     raise _TransientJob(message)
                 raise UploadError(message)
