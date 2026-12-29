@@ -1,0 +1,78 @@
+name: Cleanup pending textures
+
+on:
+  push:
+    branches:
+      - EnderSven
+    paths:
+      - '.github/workflows/cleanup-pending.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Clean outdated textures
+        run: |
+          python - <<'PY'
+          import sys, json, re
+          from pathlib import Path
+
+          sys.path.insert(0, 'tools')
+          import pending
+          from skinfile import iter_skins
+
+          entries, errors = pending.load()
+          if errors:
+              sys.exit(str(errors))
+
+          files = {
+              f.name: f for f in iter_skins(Path('skins'))
+              if f.path.suffix == '.png'
+          }
+
+          accepted, errors = pending.verify(entries, files)
+          remove = set()
+
+          for source, message in errors:
+              match = re.match(r"'([^']+)' (.*)", message)
+              if not match or not match[2].startswith((
+                  'is not the image Mojang serves',
+                  'is a classic texture but ',
+                  'is a slim texture but ',
+                  'has no PNG under skins/'
+              )):
+                  sys.exit(f'Unexpected error: {message}')
+              remove.add(match[1])
+
+          for path in Path('pending').rglob('*.json'):
+              doc = json.loads(path.read_text())
+              skins = doc.get('skins', doc)
+              names = remove.intersection(skins)
+              if names:
+                  for name in names:
+                      del skins[name]
+                  path.write_text(json.dumps(doc, indent=2) + '\n')
+                  print(f'{path}: removed {len(names)} entries')
+
+          print(f'Removed: {len(remove)}')
+          print(f'Retained: {len(accepted)}')
+          PY
+
+      - name: Downloadable corrected JSON files
+        uses: actions/upload-artifact@v4
+        with:
+          name: corrected-pending
+          path: pending/
